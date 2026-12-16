@@ -16,10 +16,14 @@
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/PatternMatch.h"
+#include "mlir/Interfaces/ViewLikeInterface.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Transforms/DialectConversion.h"
 
 using namespace mlir;
+using snn::NeuronFusionPlan;
+using snn::NeuronInputBranch;
+using snn::NeuronInputFusion;
 
 //===----------------------------------------------------------------------===//
 //  Helper: is this element type floating point?
@@ -66,17 +70,224 @@ static SmallVector<utils::IteratorType> parallelIterators(Value operand) {
 //  (|state| < 2^31) instead of 2^31 >> d_scale. State memrefs and the kernel
 //  ABI stay i32. Arithmetic width is a property of the dialect, not of the
 //  target: host and RV32 must stay numerically identical.
+//
+//  The usual decay, 0 <= decay < 2^d_scale, is taken as the high word of
+//  state * (decay << (32 - d_scale)): the same floor(state * decay / 2^d_scale)
+//  exactly, which a 32-bit target computes with one high-multiply instead of a
+//  full 64-bit product and shift. A decay of exactly 1.0 leaves the state as it
+//  is; any other decay takes the plain 64-bit form.
 //===----------------------------------------------------------------------===//
 static Value decayMul(OpBuilder &b, Location loc, int64_t decayInt, Value state,
                       int64_t dScale) {
+  if (dScale >= 0 && dScale <= 32 && decayInt == (int64_t{1} << dScale))
+    return state;
   Type i64 = b.getI64Type();
+  Value st = arith::ExtSIOp::create(b, loc, i64, state);
+  if (dScale >= 0 && dScale <= 32 && decayInt >= 0 &&
+      decayInt < (int64_t{1} << dScale)) {
+    Value dc = arith::ConstantOp::create(
+        b, loc, i64, b.getI64IntegerAttr(decayInt << (32 - dScale)));
+    Value prod = arith::MulIOp::create(b, loc, st, dc);
+    Value sh = arith::ConstantOp::create(b, loc, i64, b.getI64IntegerAttr(32));
+    return arith::TruncIOp::create(b, loc, state.getType(),
+                                   arith::ShRUIOp::create(b, loc, prod, sh));
+  }
   Value dc   = arith::ConstantOp::create(b, loc, i64, b.getI64IntegerAttr(decayInt));
-  Value st   = arith::ExtSIOp::create(b, loc, i64, state);
   Value prod = arith::MulIOp::create(b, loc, dc, st);
   Value sh   = arith::ConstantOp::create(b, loc, i64, b.getI64IntegerAttr(dScale));
   return arith::TruncIOp::create(b, loc, state.getType(),
                                  arith::ShRSIOp::create(b, loc, prod, sh));
 }
+
+//===----------------------------------------------------------------------===//
+//  Neuron input fusion (see SNNToLinalg.h)
+//===----------------------------------------------------------------------===//
+
+// `v` is a stack or heap buffer of this function, so nothing outside it can
+// read or write it.
+static bool isLocalBuffer(Value v) {
+  return v.getDefiningOp<memref::AllocaOp>() || v.getDefiningOp<memref::AllocOp>();
+}
+
+// `v` is a local buffer that only `writer` writes and only `reader` reads.
+static bool isPrivateTemporary(Value v, Operation *writer, Operation *reader) {
+  if (!isLocalBuffer(v))
+    return false;
+  for (Operation *user : v.getUsers())
+    if (user != writer && user != reader)
+      return false;
+  return true;
+}
+
+// The snn.rescale that writes `v`, if any.
+static snn::RescaleOp rescaleWriting(Value v) {
+  for (Operation *user : v.getUsers())
+    if (auto r = dyn_cast<snn::RescaleOp>(user))
+      if (r.getOutput() == v)
+        return r;
+  return nullptr;
+}
+
+// A linalg.generic computing out = in0 + in1 + ... + inN, elementwise, summed
+// left to right, on buffers of one type.
+static bool isPlainSum(linalg::GenericOp g) {
+  unsigned n = g.getNumDpsInputs();
+  if (n < 2 || g.getNumDpsInits() != 1 || g->getNumResults() != 0)
+    return false;
+  Type ty = g.getDpsInits()[0].getType();
+  for (Value in : g.getDpsInputs())
+    if (in.getType() != ty)
+      return false;
+  for (AffineMap m : g.getIndexingMapsArray())
+    if (!m.isIdentity())
+      return false;
+  for (utils::IteratorType it : g.getIteratorTypesArray())
+    if (it != utils::IteratorType::parallel)
+      return false;
+
+  Block &body = g.getRegion().front();
+  if (body.getOperations().size() != n) // n - 1 adds and the yield
+    return false;
+  Value acc = body.getArgument(0);
+  auto it = body.begin();
+  for (unsigned i = 1; i < n; ++i, ++it) {
+    if (!isa<arith::AddIOp, arith::AddFOp>(*it) || it->getOperand(0) != acc ||
+        it->getOperand(1) != body.getArgument(i))
+      return false;
+    acc = it->getResult(0);
+  }
+  auto yield = dyn_cast<linalg::YieldOp>(*it);
+  return yield && yield.getNumOperands() == 1 && yield.getOperand(0) == acc;
+}
+
+// The plain sum that writes `v`, if any.
+static linalg::GenericOp sumWriting(Value v) {
+  for (Operation *user : v.getUsers())
+    if (auto g = dyn_cast<linalg::GenericOp>(user))
+      if (g.getNumDpsInits() == 1 && g.getDpsInits()[0] == v && isPlainSum(g))
+        return g;
+  return nullptr;
+}
+
+// One branch `v`, read by `reader`: its rescale is absorbed if it writes `v`
+// as a private temporary of `reader` in `block`.
+static NeuronInputBranch branchFor(Value v, Operation *reader, Block *block,
+                                   NeuronInputFusion &fusion) {
+  snn::RescaleOp r = rescaleWriting(v);
+  if (r && r->getBlock() == block && isPrivateTemporary(v, r, reader)) {
+    fusion.absorbed.push_back(r);
+    return {r.getInput(),
+            static_cast<int64_t>(r.getDScale()) - static_cast<int64_t>(r.getWScale()),
+            r};
+  }
+  return {v, 0, reader};
+}
+
+std::optional<NeuronInputFusion>
+snn::planNeuronInputFusion(NeuronOpInterface neuron) {
+  Operation *op = neuron.getOperation();
+  Block *block = op->getBlock();
+  Value in = neuron.getNeuronInput();
+  NeuronInputFusion fusion;
+
+  linalg::GenericOp sum = sumWriting(in);
+  if (sum && sum->getBlock() == block && isPrivateTemporary(in, sum, op)) {
+    fusion.absorbed.push_back(sum);
+    for (Value branch : sum.getDpsInputs())
+      fusion.branches.push_back(branchFor(branch, sum, block, fusion));
+  } else {
+    fusion.branches.push_back(branchFor(in, op, block, fusion));
+  }
+  if (fusion.absorbed.empty())
+    return std::nullopt;
+  return fusion;
+}
+
+void snn::eraseAbsorbedOps(const NeuronFusionPlan &plan) {
+  for (const auto &entry : plan)
+    for (Operation *op : entry.second.absorbed)
+      op->erase();
+}
+
+// Every branch accumulator keeps its value from the op that read it to
+// `neuron`: a local buffer whose every other use, through any view of it,
+// comes before that reader. The neuron then reads what the reader would have.
+static bool accumulatorsKeepTheirValue(Operation *neuron,
+                                       const NeuronInputFusion &fusion) {
+  Block *block = neuron->getBlock();
+  for (const NeuronInputBranch &branch : fusion.branches) {
+    if (!isLocalBuffer(branch.accumulator))
+      return false;
+    SmallVector<Value> worklist = {branch.accumulator};
+    while (!worklist.empty()) {
+      Value v = worklist.pop_back_val();
+      for (Operation *user : v.getUsers()) {
+        if (user == branch.reader)
+          continue;
+        Operation *at = block->findAncestorOpInBlock(*user);
+        if (!at || !at->isBeforeInBlock(branch.reader))
+          return false;
+        if (isa<ViewLikeOpInterface, memref::CastOp>(user))
+          for (Value r : user->getResults())
+            worklist.push_back(r);
+      }
+    }
+  }
+  return true;
+}
+
+namespace {
+// How a neuron pattern reads its input: one operand as it is, or, fused, one
+// operand per branch, each shifted into the neuron's format and summed in order.
+struct NeuronInput {
+  SmallVector<Value> operands;
+  const NeuronInputFusion *fusion = nullptr;
+
+  NeuronInput(Operation *neuron, Value input, const NeuronFusionPlan *plan) {
+    if (plan) {
+      auto it = plan->find(neuron);
+      if (it != plan->end())
+        fusion = &it->second;
+    }
+    if (!fusion) {
+      operands.push_back(input);
+      return;
+    }
+    for (const NeuronInputBranch &branch : fusion->branches)
+      operands.push_back(branch.accumulator);
+  }
+
+  unsigned size() const { return operands.size(); }
+
+  // The input element of the loop body, of type `elem`, from its leading args.
+  Value read(OpBuilder &b, Location loc, ValueRange args, Type elem) const {
+    if (!fusion)
+      return args[0];
+    Value sum;
+    for (unsigned i = 0; i < size(); ++i) {
+      Value term = args[i];
+      if (term.getType() != elem)
+        term = arith::ExtSIOp::create(b, loc, elem, term);
+      int64_t shift = fusion->branches[i].shift;
+      if (shift > 0)
+        term = arith::ShLIOp::create(
+            b, loc, term,
+            arith::ConstantOp::create(b, loc, elem, b.getIntegerAttr(elem, shift)));
+      else if (shift < 0)
+        term = arith::ShRSIOp::create(
+            b, loc, term,
+            arith::ConstantOp::create(b, loc, elem, b.getIntegerAttr(elem, -shift)));
+      if (!sum)
+        sum = term;
+      else if (isa<FloatType>(elem))
+        sum = arith::AddFOp::create(b, loc, sum, term);
+      else
+        sum = arith::AddIOp::create(b, loc, sum, term);
+    }
+    return sum;
+  }
+};
+} // namespace
 
 //===----------------------------------------------------------------------===//
 //  Pattern: snn.linear → linalg.matvec (float) or linalg.generic (int)
@@ -651,7 +862,10 @@ struct LowerRescale : public OpRewritePattern<snn::RescaleOp> {
 //  Pattern: snn.cubalif → linalg.generic (float or quantized dynamics)
 //===----------------------------------------------------------------------===//
 struct LowerCubaLIF : public OpRewritePattern<snn::CubaLIFOp> {
-  using OpRewritePattern::OpRewritePattern;
+  const NeuronFusionPlan *plan;
+
+  LowerCubaLIF(MLIRContext *ctx, const NeuronFusionPlan *plan)
+      : OpRewritePattern(ctx), plan(plan) {}
 
   LogicalResult matchAndRewrite(snn::CubaLIFOp op,
                                 PatternRewriter &rewriter) const override {
@@ -661,7 +875,9 @@ struct LowerCubaLIF : public OpRewritePattern<snn::CubaLIFOp> {
     Value voltage = op.getVoltage();
     Value output = op.getOutput();
 
-    SmallVector<AffineMap> maps = identityMaps(rewriter, input, 4);
+    NeuronInput in(op, input, plan);
+    Type inElem = cast<MemRefType>(input.getType()).getElementType();
+    SmallVector<AffineMap> maps = identityMaps(rewriter, input, in.size() + 3);
     SmallVector<utils::IteratorType> iterTypes = parallelIterators(input);
 
     if (isFloatMemRef(input)) {
@@ -675,10 +891,11 @@ struct LowerCubaLIF : public OpRewritePattern<snn::CubaLIFOp> {
       Type fTy = cast<MemRefType>(input.getType()).getElementType();
 
       linalg::GenericOp::create(rewriter,
-          loc, TypeRange{}, ValueRange{input},
+          loc, TypeRange{}, in.operands,
           ValueRange{current, voltage, output}, maps, iterTypes,
           [&](OpBuilder &b, Location loc, ValueRange args) {
-            Value s = args[0], c = args[1], v = args[2];
+            unsigned n = in.size();
+            Value s = in.read(b, loc, args, inElem), c = args[n], v = args[n + 1];
             // current = cur_decay * current + input
             Value cd = arith::ConstantOp::create(b,
                 loc, fTy, b.getFloatAttr(fTy, curDecay));
@@ -712,10 +929,11 @@ struct LowerCubaLIF : public OpRewritePattern<snn::CubaLIFOp> {
           cast<MemRefType>(output.getType()).getElementType(); // i8
 
       linalg::GenericOp::create(rewriter,
-          loc, TypeRange{}, ValueRange{input},
+          loc, TypeRange{}, in.operands,
           ValueRange{current, voltage, output}, maps, iterTypes,
           [&](OpBuilder &b, Location loc, ValueRange args) {
-            Value s = args[0], c = args[1], v = args[2];
+            unsigned n = in.size();
+            Value s = in.read(b, loc, args, inElem), c = args[n], v = args[n + 1];
 
             // c_new = (cur_decay * c) >> d_scale + input
             Value cNew = arith::AddIOp::create(b, loc,
@@ -748,7 +966,10 @@ struct LowerCubaLIF : public OpRewritePattern<snn::CubaLIFOp> {
 //      1-state (voltage), spike output (f32 or i8)
 //===----------------------------------------------------------------------===//
 struct LowerLIF : public OpRewritePattern<snn::LIFOp> {
-  using OpRewritePattern::OpRewritePattern;
+  const NeuronFusionPlan *plan;
+
+  LowerLIF(MLIRContext *ctx, const NeuronFusionPlan *plan)
+      : OpRewritePattern(ctx), plan(plan) {}
 
   LogicalResult matchAndRewrite(snn::LIFOp op,
                                 PatternRewriter &rewriter) const override {
@@ -757,7 +978,9 @@ struct LowerLIF : public OpRewritePattern<snn::LIFOp> {
     Value voltage = op.getVoltage();
     Value output = op.getOutput();
 
-    SmallVector<AffineMap> maps = identityMaps(rewriter, input, 3);
+    NeuronInput in(op, input, plan);
+    Type inElem = cast<MemRefType>(input.getType()).getElementType();
+    SmallVector<AffineMap> maps = identityMaps(rewriter, input, in.size() + 2);
     SmallVector<utils::IteratorType> iterTypes = parallelIterators(input);
 
     if (isFloatMemRef(input)) {
@@ -767,10 +990,10 @@ struct LowerLIF : public OpRewritePattern<snn::LIFOp> {
       Type fTy = cast<MemRefType>(input.getType()).getElementType();
 
       linalg::GenericOp::create(rewriter,
-          loc, TypeRange{}, ValueRange{input},
+          loc, TypeRange{}, in.operands,
           ValueRange{voltage, output}, maps, iterTypes,
           [&](OpBuilder &b, Location loc, ValueRange args) {
-            Value s = args[0], v = args[1];
+            Value s = in.read(b, loc, args, inElem), v = args[in.size()];
             // voltage = decay * voltage + input
             Value dc      = arith::ConstantOp::create(b, loc, fTy, b.getFloatAttr(fTy, decay));
             Value vScaled = arith::MulFOp::create(b, loc, dc, v);
@@ -798,10 +1021,10 @@ struct LowerLIF : public OpRewritePattern<snn::LIFOp> {
           cast<MemRefType>(output.getType()).getElementType(); // i8
 
       linalg::GenericOp::create(rewriter,
-          loc, TypeRange{}, ValueRange{input},
+          loc, TypeRange{}, in.operands,
           ValueRange{voltage, output}, maps, iterTypes,
           [&](OpBuilder &b, Location loc, ValueRange args) {
-            Value s = args[0], v = args[1];
+            Value s = in.read(b, loc, args, inElem), v = args[in.size()];
 
             // voltage = (decay * v) >> d_scale + input
             Value vNew = arith::AddIOp::create(b, loc,
@@ -830,7 +1053,10 @@ struct LowerLIF : public OpRewritePattern<snn::LIFOp> {
 //      1-state (voltage), voltage output — no threshold or spike
 //===----------------------------------------------------------------------===//
 struct LowerLI : public OpRewritePattern<snn::LIOp> {
-  using OpRewritePattern::OpRewritePattern;
+  const NeuronFusionPlan *plan;
+
+  LowerLI(MLIRContext *ctx, const NeuronFusionPlan *plan)
+      : OpRewritePattern(ctx), plan(plan) {}
 
   LogicalResult matchAndRewrite(snn::LIOp op,
                                 PatternRewriter &rewriter) const override {
@@ -839,7 +1065,9 @@ struct LowerLI : public OpRewritePattern<snn::LIOp> {
     Value voltage = op.getVoltage();
     Value output = op.getOutput();
 
-    SmallVector<AffineMap> maps = identityMaps(rewriter, input, 3);
+    NeuronInput in(op, input, plan);
+    Type inElem = cast<MemRefType>(input.getType()).getElementType();
+    SmallVector<AffineMap> maps = identityMaps(rewriter, input, in.size() + 2);
     SmallVector<utils::IteratorType> iterTypes = parallelIterators(input);
 
     if (isFloatMemRef(input)) {
@@ -847,10 +1075,10 @@ struct LowerLI : public OpRewritePattern<snn::LIOp> {
       Type fTy = cast<MemRefType>(input.getType()).getElementType();
 
       linalg::GenericOp::create(rewriter,
-          loc, TypeRange{}, ValueRange{input},
+          loc, TypeRange{}, in.operands,
           ValueRange{voltage, output}, maps, iterTypes,
           [&](OpBuilder &b, Location loc, ValueRange args) {
-            Value s = args[0], v = args[1];
+            Value s = in.read(b, loc, args, inElem), v = args[in.size()];
             // voltage = decay * voltage + input
             Value dc      = arith::ConstantOp::create(b, loc, fTy, b.getFloatAttr(fTy, decay));
             Value vScaled = arith::MulFOp::create(b, loc, dc, v);
@@ -863,10 +1091,10 @@ struct LowerLI : public OpRewritePattern<snn::LIOp> {
       int64_t decayInt = op.getDecayInt();
 
       linalg::GenericOp::create(rewriter,
-          loc, TypeRange{}, ValueRange{input},
+          loc, TypeRange{}, in.operands,
           ValueRange{voltage, output}, maps, iterTypes,
           [&](OpBuilder &b, Location loc, ValueRange args) {
-            Value s = args[0], v = args[1];
+            Value s = in.read(b, loc, args, inElem), v = args[in.size()];
 
             // voltage = (decay * v) >> d_scale + input
             Value vNew = arith::AddIOp::create(b, loc,
@@ -885,7 +1113,10 @@ struct LowerLI : public OpRewritePattern<snn::LIOp> {
 //      2-state (current+voltage), voltage output — no threshold or spike
 //===----------------------------------------------------------------------===//
 struct LowerCubaLI : public OpRewritePattern<snn::CubaLIOp> {
-  using OpRewritePattern::OpRewritePattern;
+  const NeuronFusionPlan *plan;
+
+  LowerCubaLI(MLIRContext *ctx, const NeuronFusionPlan *plan)
+      : OpRewritePattern(ctx), plan(plan) {}
 
   LogicalResult matchAndRewrite(snn::CubaLIOp op,
                                 PatternRewriter &rewriter) const override {
@@ -895,7 +1126,9 @@ struct LowerCubaLI : public OpRewritePattern<snn::CubaLIOp> {
     Value voltage = op.getVoltage();
     Value output = op.getOutput();
 
-    SmallVector<AffineMap> maps = identityMaps(rewriter, input, 4);
+    NeuronInput in(op, input, plan);
+    Type inElem = cast<MemRefType>(input.getType()).getElementType();
+    SmallVector<AffineMap> maps = identityMaps(rewriter, input, in.size() + 3);
     SmallVector<utils::IteratorType> iterTypes = parallelIterators(input);
 
     if (isFloatMemRef(input)) {
@@ -904,10 +1137,11 @@ struct LowerCubaLI : public OpRewritePattern<snn::CubaLIOp> {
       Type fTy = cast<MemRefType>(input.getType()).getElementType();
 
       linalg::GenericOp::create(rewriter,
-          loc, TypeRange{}, ValueRange{input},
+          loc, TypeRange{}, in.operands,
           ValueRange{current, voltage, output}, maps, iterTypes,
           [&](OpBuilder &b, Location loc, ValueRange args) {
-            Value s = args[0], c = args[1], v = args[2];
+            unsigned n = in.size();
+            Value s = in.read(b, loc, args, inElem), c = args[n], v = args[n + 1];
             Value cd      = arith::ConstantOp::create(b, loc, fTy, b.getFloatAttr(fTy, curDecay));
             Value cScaled = arith::MulFOp::create(b, loc, cd, c);
             Value cNew    = arith::AddFOp::create(b, loc, cScaled, s);
@@ -923,10 +1157,11 @@ struct LowerCubaLI : public OpRewritePattern<snn::CubaLIOp> {
       int64_t volDecayInt = op.getVolDecayInt();
 
       linalg::GenericOp::create(rewriter,
-          loc, TypeRange{}, ValueRange{input},
+          loc, TypeRange{}, in.operands,
           ValueRange{current, voltage, output}, maps, iterTypes,
           [&](OpBuilder &b, Location loc, ValueRange args) {
-            Value s = args[0], c = args[1], v = args[2];
+            unsigned n = in.size();
+            Value s = in.read(b, loc, args, inElem), c = args[n], v = args[n + 1];
 
             Value cNew = arith::AddIOp::create(b, loc,
                 decayMul(b, loc, curDecayInt, c, dScale), s);
@@ -959,8 +1194,18 @@ struct ConvertSNNToLinalgPass
   // getArgument/getDescription/getDependentDialects come from the generated
   // base (declared in Passes.td).
   void runOnOperation() override {
+    // Fuse each neuron's input wherever its accumulators provably keep their
+    // value up to the neuron.
+    snn::NeuronFusionPlan plan;
+    getOperation()->walk([&](snn::NeuronOpInterface neuron) {
+      std::optional<NeuronInputFusion> fusion = snn::planNeuronInputFusion(neuron);
+      if (fusion && accumulatorsKeepTheirValue(neuron, *fusion))
+        plan[neuron.getOperation()] = std::move(*fusion);
+    });
+    snn::eraseAbsorbedOps(plan);
+
     RewritePatternSet patterns(&getContext());
-    patterns.add<LowerLinear, LowerConv2d, LowerConv1d, LowerSumPool2d, LowerAvgPool2d, LowerRescale, LowerCubaLIF, LowerCubaLI, LowerLIF, LowerLI>(&getContext());
+    snn::populateSNNToLinalgPatterns(patterns, &plan);
 
     ConversionTarget target(getContext());
     // SNN ops must be eliminated
@@ -975,6 +1220,20 @@ struct ConvertSNNToLinalgPass
   }
 };
 } // namespace
+
+void snn::populateSNNNeuronToLinalgPatterns(RewritePatternSet &patterns,
+                                            const NeuronFusionPlan *plan) {
+  MLIRContext *ctx = patterns.getContext();
+  patterns.add<LowerRescale>(ctx);
+  patterns.add<LowerCubaLIF, LowerCubaLI, LowerLIF, LowerLI>(ctx, plan);
+}
+
+void snn::populateSNNToLinalgPatterns(RewritePatternSet &patterns,
+                                      const NeuronFusionPlan *plan) {
+  patterns.add<LowerLinear, LowerConv2d, LowerConv1d, LowerSumPool2d,
+               LowerAvgPool2d>(patterns.getContext());
+  populateSNNNeuronToLinalgPatterns(patterns, plan);
+}
 
 std::unique_ptr<mlir::Pass> snn::createConvertSNNToLinalgPass() {
   return std::make_unique<ConvertSNNToLinalgPass>();

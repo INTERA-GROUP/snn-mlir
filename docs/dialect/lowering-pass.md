@@ -173,3 +173,43 @@ there is nothing extra to register or build. `SynapseOpInterface` is used the sa
 > across ops and only the parameters differ — that is the common case for a hardware backend, and
 > it means adding a fifth neuron op later costs you nothing here. Keep a concrete-op pattern when a
 > single op needs genuinely bespoke handling.
+
+## Reusing the CPU lowering in your own pass
+
+A backend that runs only part of a network (say, the synapses) can leave the rest to the CPU
+lowering that `--convert-snn-to-linalg` uses. `SNN/Conversion/SNNToLinalg.h` exposes it, linked
+from `MLIRSNNToLinalg`:
+
+| Function | What it does |
+|---|---|
+| `populateSNNToLinalgPatterns(patterns, plan)` | every pattern of `--convert-snn-to-linalg` |
+| `populateSNNNeuronToLinalgPatterns(patterns, plan)` | only `snn.rescale` and the four neurons |
+| `planNeuronInputFusion(neuron)` | what a neuron would read with its input producers folded in |
+| `eraseAbsorbedOps(plan)` | erases the ops a plan folds in, before lowering |
+
+**Neuron input fusion.** A neuron's input usually comes straight from an `snn.rescale`, or, on a
+fan-in neuron, from a `linalg.generic` summing several rescaled branches. The CPU lowering folds
+those into the neuron's own loop: it reads each accumulator, shifts it into the neuron's format and
+sums the branches in order. One loop instead of one per op, no temporary buffers, and the same
+result bit for bit (a left shift distributes over the sum).
+
+`--convert-snn-to-linalg` folds a neuron's input only when it can prove the accumulators keep their
+value up to the neuron: each is a local buffer, and nothing uses it after the op that read it. A
+pass that places those buffers itself (in memory it manages, where that proof is not visible in the
+IR) can take `planNeuronInputFusion` for every neuron it knows to be safe, erase the absorbed ops,
+and hand the plan to the patterns:
+
+```cpp
+#include "SNN/Conversion/SNNToLinalg.h"
+
+snn::NeuronFusionPlan plan;
+module.walk([&](snn::NeuronOpInterface neuron) {
+  if (auto fusion = snn::planNeuronInputFusion(neuron))
+    plan[neuron.getOperation()] = std::move(*fusion);   // your pass vouches for the buffers
+});
+// ... move the buffers, updating each branch's accumulator if it moved ...
+snn::eraseAbsorbedOps(plan);
+
+RewritePatternSet patterns(ctx);
+snn::populateSNNNeuronToLinalgPatterns(patterns, &plan);
+```

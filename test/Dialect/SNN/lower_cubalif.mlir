@@ -25,18 +25,18 @@ func.func @cubalif_float(
   return
 }
 
-// Quantized path: each Q12 decay product is taken in i64 and truncated back, while state,
+// Quantized path: each Q12 decay product is taken in i64 (its high word) and truncated back, while state,
 // threshold and spike stay i32/i8. Both decay stages are pinned — a partial revert must fail.
 // CHECK-LABEL: func.func @cubalif_quantized
 // CHECK:         linalg.generic
 // CHECK:         arith.extsi %{{.*}} : i32 to i64
 // CHECK:         arith.muli %{{.*}} : i64
-// CHECK:         arith.shrsi %{{.*}} : i64
+// CHECK:         arith.shrui %{{.*}} : i64
 // CHECK:         arith.trunci %{{.*}} : i64 to i32
 // CHECK:         arith.addi %{{.*}} : i32
 // CHECK:         arith.extsi %{{.*}} : i32 to i64
 // CHECK:         arith.muli %{{.*}} : i64
-// CHECK:         arith.shrsi %{{.*}} : i64
+// CHECK:         arith.shrui %{{.*}} : i64
 // CHECK:         arith.trunci %{{.*}} : i64 to i32
 // CHECK:         arith.addi %{{.*}} : i32
 // CHECK:         arith.cmpi sgt
