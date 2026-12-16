@@ -1,4 +1,10 @@
 # Changelog
+## v1.1.0 (2026-12-16)
+
+### Feat
+
+- **lowering**: fold the rescales and the fan-in sum into the neuron loop
+
 ## v1.0.0 (2026-08-25)
 
 ### Feat
