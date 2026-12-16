@@ -4,7 +4,7 @@ import lit.formats
 import os
 
 config.name = "SNN"
-config.test_format = lit.formats.ShTest(not lit_config.useValgrind)
+config.test_format = lit.formats.ShTest(execute_external=False)
 config.suffixes = [".mlir"]
 config.test_source_root = os.path.dirname(__file__)
 config.test_exec_root = config.snn_obj_root
